@@ -10,10 +10,13 @@ all: barenn
 barenn: barenn.cpp
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
-cuda: barenn-cuda
+cuda: barenn-cuda barenn-cuda-inicial
 
 barenn-cuda: barenn.cu barenn.cpp
 	$(NVCC) $(NVCCFLAGS) $(CUDA_ARCH) -Xcompiler=-ffp-contract=off,-pthread $< -o $@
 
+barenn-cuda-inicial: barenn.cu barenn.cpp
+	$(NVCC) $(NVCCFLAGS) $(CUDA_ARCH) -DBARENN_CUDA_INITIAL -Xcompiler=-ffp-contract=off,-pthread $< -o $@
+
 clean:
-	rm -f barenn barenn-cuda
+	rm -f barenn barenn-cuda barenn-cuda-inicial
