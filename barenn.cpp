@@ -25,70 +25,59 @@ class DenseLayer {
     int in_features;
     int out_features;
     bool final;
-    // weights[i][j] liga a entrada j ao neurônio de saída i.
-    vector<vector<float>> weights;
+    // Cada linha contígua liga todas as entradas a um neurônio de saída.
+    vector<float> weights;
     vector<float> bias;
-    // Dados do último forward usados para calcular os gradientes.
-    vector<float> last_input;
     vector<float> last_z;
+    vector<float> output;
+    vector<float> delta;
+    vector<float> grad_in;
 
 public:
     DenseLayer(int input_size, int output_size, bool is_final = false)
         : in_features(input_size), out_features(output_size), final(is_final),
-          weights(output_size, vector<float>(input_size)), bias(output_size, 0) {
-        // A semente fixa torna a inicialização de cada camada reproduzível.
+          weights(input_size * output_size), bias(output_size),
+          last_z(output_size), output(output_size), delta(output_size),
+          grad_in(input_size) {
         mt19937 gen(1337);
         uniform_real_distribution<float> distribution(-0.05f, 0.05f);
-        for (auto& row : weights) {
-            for (float& weight : row) {
-                weight = distribution(gen);
-            }
+        for (float& weight : weights) {
+            weight = distribution(gen);
         }
     }
 
-    vector<float> Forward(vector<float> input) {
-        last_input = input;
-        last_z.resize(out_features);
-        vector<float> out(out_features);
-        // Cada neurônio soma o viés aos produtos entre entradas e pesos.
+    const vector<float>& Forward(const vector<float>& input) {
         for (int i = 0; i < out_features; ++i) {
+            const float* row = weights.data() + i * in_features;
             float sum = bias[i];
             for (int j = 0; j < in_features; ++j) {
-                sum += input[j] * weights[i][j];
+                sum += input[j] * row[j];
             }
             last_z[i] = sum;
-            // As camadas ocultas usam ReLU. A última devolve escores lineares.
-            out[i] = final ? sum : max(0.0f, sum);
+            output[i] = final ? sum : max(0.0f, sum);
         }
-        return out;
+        return output;
     }
 
-    vector<float> Backward(vector<float> grad_out, float learning_rate) {
-        // Delta é o gradiente da perda em relação à soma antes da ativação.
-        // Na ReLU, o gradiente passa apenas quando essa soma é positiva.
-        vector<float> delta(out_features);
+    const vector<float>& Backward(const vector<float>& input,
+                                  const vector<float>& grad_out,
+                                  float learning_rate) {
+        fill(grad_in.begin(), grad_in.end(), 0.0f);
         for (int i = 0; i < out_features; ++i) {
             delta[i] = final ? grad_out[i]
                              : grad_out[i] * (last_z[i] > 0.0f ? 1.0f : 0.0f);
         }
 
-        // O gradiente da entrada usa os pesos anteriores à atualização.
-        vector<float> grad_in(in_features);
-        for (int i = 0; i < in_features; ++i) {
-            float sum = 0;
-            for (int j = 0; j < out_features; ++j) {
-                sum += delta[j] * weights[j][i];
-            }
-            grad_in[i] = sum;
-        }
-
-        // SGD por amostra. O gradiente do peso é delta vezes a entrada.
-        // O gradiente do viés é o próprio delta.
         for (int i = 0; i < out_features; ++i) {
+            float* row = weights.data() + i * in_features;
+            const float d = delta[i];
+            // Cada gradiente ainda soma os termos na ordem dos neurônios.
+            // Propaga o valor antigo antes de atualizar o peso da amostra.
             for (int j = 0; j < in_features; ++j) {
-                weights[i][j] -= learning_rate * (delta[i] * last_input[j]);
+                grad_in[j] += d * row[j];
+                row[j] -= learning_rate * (d * input[j]);
             }
-            bias[i] -= learning_rate * delta[i];
+            bias[i] -= learning_rate * d;
         }
         return grad_in;
     }
@@ -176,7 +165,7 @@ void avaliar(DenseLayer& l1, DenseLayer& l2, DenseLayer& l3,
     // Só fazemos forward aqui. Os pesos ficam fixos.
     for (size_t i = 0; i < teste.size(); ++i) {
         const auto& amostra = teste[i];
-        auto escores = l3.Forward(l2.Forward(l1.Forward(amostra.imagem)));
+        const auto& escores = l3.Forward(l2.Forward(l1.Forward(amostra.imagem)));
         // O índice do maior escore indica a classe prevista.
         int previsto = static_cast<int>(
             max_element(escores.begin(), escores.end()) - escores.begin());
@@ -279,14 +268,16 @@ int main(int argc, char** argv) {
             double perda_total = 0;
             // Uma época percorre todo o conjunto na ordem do arquivo.
             for (const auto& amostra : treino) {
-                auto escores = l3.Forward(l2.Forward(l1.Forward(amostra.imagem)));
+                const auto& saida1 = l1.Forward(amostra.imagem);
+                const auto& saida2 = l2.Forward(saida1);
+                const auto& escores = l3.Forward(saida2);
                 perda_total += Barenn::perda(escores, amostra.rotulo, &gradiente);
 
                 // Propaga o gradiente da última camada até a primeira.
                 // Cada Backward também atualiza os parâmetros da sua camada.
-                auto grad3 = l3.Backward(gradiente, taxa);
-                auto grad2 = l2.Backward(grad3, taxa);
-                l1.Backward(grad2, taxa);
+                const auto& grad3 = l3.Backward(saida2, gradiente, taxa);
+                const auto& grad2 = l2.Backward(saida1, grad3, taxa);
+                l1.Backward(amostra.imagem, grad2, taxa);
             }
             perdas[epoca] = perda_total / treino.size();
         }
