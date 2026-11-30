@@ -2,6 +2,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -10,6 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -46,16 +48,22 @@ public:
         }
     }
 
-    const vector<float>& Forward(const vector<float>& input) {
+    void Predict(const float* input, float* result, float* pre_activation = nullptr) const {
         for (int i = 0; i < out_features; ++i) {
             const float* row = weights.data() + i * in_features;
             float sum = bias[i];
             for (int j = 0; j < in_features; ++j) {
                 sum += input[j] * row[j];
             }
-            last_z[i] = sum;
-            output[i] = final ? sum : max(0.0f, sum);
+            if (pre_activation) {
+                pre_activation[i] = sum;
+            }
+            result[i] = final ? sum : max(0.0f, sum);
         }
+    }
+
+    const vector<float>& Forward(const vector<float>& input) {
+        Predict(input.data(), output.data(), last_z.data());
         return output;
     }
 
@@ -120,7 +128,7 @@ vector<Amostra> ler_dados(const string& caminho) {
             throw runtime_error(caminho + ":" + to_string(numero_linha) +
                 " — esperados 64 atributos de 0 a 16 e um rótulo inteiro de 0 a 9");
         }
-        dados.push_back(move(amostra));
+        dados.push_back(std::move(amostra));
     }
     if (arquivo.bad() || dados.empty()) {
         throw runtime_error("Falha de leitura ou arquivo vazio: " + caminho);
@@ -130,7 +138,7 @@ vector<Amostra> ler_dados(const string& caminho) {
 
 // Calcula metade da soma dos erros quadráticos. O alvo vale 1 para a
 // classe correta e 0 para as demais. O erro também é a derivada por escore.
-float perda(const vector<float>& escores, int rotulo,
+float perda(const float* escores, int rotulo,
             vector<float>* gradiente = nullptr) {
     float total = 0;
     for (int i = 0; i < classes; ++i) {
@@ -143,8 +151,68 @@ float perda(const vector<float>& escores, int rotulo,
     return total;
 }
 
-void avaliar(DenseLayer& l1, DenseLayer& l2, DenseLayer& l3,
-             const vector<Amostra>& teste) {
+constexpr int oculta1 = 32;
+constexpr int oculta2 = 16;
+using Escores = array<float, classes>;
+
+size_t threads_avaliacao(size_t amostras) {
+    const char* valor = getenv("BARENN_THREADS");
+    if (!valor) {
+        return min(amostras, size_t{4});
+    }
+    const string texto(valor);
+    if (texto.empty() || texto.find_first_not_of("0123456789") != string::npos) {
+        throw runtime_error("BARENN_THREADS deve ser um inteiro de 1 a 64.");
+    }
+    const auto n = stoul(texto);
+    if (n < 1 || n > 64) {
+        throw runtime_error("BARENN_THREADS deve ser um inteiro de 1 a 64.");
+    }
+    return min(amostras, static_cast<size_t>(n));
+}
+
+vector<Escores> prever_cpu(const DenseLayer& l1, const DenseLayer& l2,
+                           const DenseLayer& l3, const vector<Amostra>& teste) {
+    vector<Escores> escores(teste.size());
+    const size_t threads = threads_avaliacao(teste.size());
+    const auto executar = [&](size_t tarefa) {
+        array<float, oculta1> saida1;
+        array<float, oculta2> saida2;
+        const size_t inicio = tarefa * teste.size() / threads;
+        const size_t fim = (tarefa + 1) * teste.size() / threads;
+        for (size_t i = inicio; i < fim; ++i) {
+            l1.Predict(teste[i].imagem.data(), saida1.data());
+            l2.Predict(saida1.data(), saida2.data());
+            l3.Predict(saida2.data(), escores[i].data());
+        }
+    };
+
+    const auto inicio = chrono::steady_clock::now();
+    vector<thread> workers;
+    workers.reserve(threads - 1);
+    try {
+        for (size_t i = 1; i < threads; ++i) {
+            workers.emplace_back(executar, i);
+        }
+    } catch (...) {
+        for (auto& worker : workers) {
+            worker.join();
+        }
+        throw;
+    }
+    executar(0);
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    if (getenv("BARENN_PROFILE")) {
+        const chrono::duration<double> tempo = chrono::steady_clock::now() - inicio;
+        cerr << "Inferencia CPU (s) " << tempo.count() << " | threads " << threads << '\n';
+    }
+    return escores;
+}
+
+void avaliar(const vector<Escores>& previsoes, const vector<Amostra>& teste) {
     struct Exemplo {
         size_t linha;
         int real;
@@ -165,14 +233,14 @@ void avaliar(DenseLayer& l1, DenseLayer& l2, DenseLayer& l3,
     // Só fazemos forward aqui. Os pesos ficam fixos.
     for (size_t i = 0; i < teste.size(); ++i) {
         const auto& amostra = teste[i];
-        const auto& escores = l3.Forward(l2.Forward(l1.Forward(amostra.imagem)));
+        const auto& escores = previsoes[i];
         // O índice do maior escore indica a classe prevista.
         int previsto = static_cast<int>(
             max_element(escores.begin(), escores.end()) - escores.begin());
         bool acertou = previsto == amostra.rotulo;
         acertos += acertou;
         ++confusoes[amostra.rotulo][previsto];
-        perda_total += perda(escores, amostra.rotulo);
+        perda_total += perda(escores.data(), amostra.rotulo);
 
         // Guarda até três acertos e três erros para ilustrar a saída.
         // A acurácia usa todas as imagens, inclusive as não exibidas.
@@ -256,9 +324,9 @@ int main(int argc, char** argv) {
         constexpr int epocas = 51;
         constexpr float taxa = 0.02f;
         // Rede densa com dimensões 64 -> 32 -> 16 -> 10.
-        Barenn::DenseLayer l1(Barenn::entradas, 32);
-        Barenn::DenseLayer l2(32, 16);
-        Barenn::DenseLayer l3(16, Barenn::classes, true);
+        Barenn::DenseLayer l1(Barenn::entradas, Barenn::oculta1);
+        Barenn::DenseLayer l2(Barenn::oculta1, Barenn::oculta2);
+        Barenn::DenseLayer l3(Barenn::oculta2, Barenn::classes, true);
         vector<float> gradiente(Barenn::classes);
         array<double, epocas> perdas{};
 
@@ -271,7 +339,7 @@ int main(int argc, char** argv) {
                 const auto& saida1 = l1.Forward(amostra.imagem);
                 const auto& saida2 = l2.Forward(saida1);
                 const auto& escores = l3.Forward(saida2);
-                perda_total += Barenn::perda(escores, amostra.rotulo, &gradiente);
+                perda_total += Barenn::perda(escores.data(), amostra.rotulo, &gradiente);
 
                 // Propaga o gradiente da última camada até a primeira.
                 // Cada Backward também atualiza os parâmetros da sua camada.
@@ -291,7 +359,7 @@ int main(int argc, char** argv) {
                  << " | perda media " << perdas[epoca] << "\n";
         }
         cout << "Tempo de treino " << tempo.count() << " s\n";
-        Barenn::avaliar(l1, l2, l3, teste);
+        Barenn::avaliar(Barenn::prever_cpu(l1, l2, l3, teste), teste);
     } catch (const exception& erro) {
         cerr << "Erro: " << erro.what() << "\n";
         return 1;
