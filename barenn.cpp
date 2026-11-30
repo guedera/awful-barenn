@@ -22,6 +22,11 @@ namespace Barenn {
 // Cada imagem tem 64 atributos e pertence a uma das dez classes.
 constexpr int entradas = 64;
 constexpr int classes = 10;
+constexpr int oculta1 = 32;
+constexpr int oculta2 = 16;
+constexpr int epocas = 51;
+constexpr float taxa = 0.02f;
+using Escores = array<float, classes>;
 
 class DenseLayer {
     int in_features;
@@ -47,6 +52,11 @@ public:
             weight = distribution(gen);
         }
     }
+
+#ifdef BARENN_CUDA
+    const vector<float>& Weights() const { return weights; }
+    const vector<float>& Bias() const { return bias; }
+#endif
 
     void Predict(const float* input, float* result, float* pre_activation = nullptr) const {
         for (int i = 0; i < out_features; ++i) {
@@ -150,10 +160,6 @@ float perda(const float* escores, int rotulo,
     }
     return total;
 }
-
-constexpr int oculta1 = 32;
-constexpr int oculta2 = 16;
-using Escores = array<float, classes>;
 
 size_t threads_avaliacao(size_t amostras) {
     const char* valor = getenv("BARENN_THREADS");
@@ -304,6 +310,18 @@ void avaliar(const vector<Escores>& previsoes, const vector<Amostra>& teste) {
     }
 }
 
+#ifdef BARENN_CUDA
+struct ResultadoCuda {
+    array<double, epocas> perdas{};
+    vector<Escores> previsoes;
+    double tempo_treino;
+};
+
+ResultadoCuda executar_cuda(const DenseLayer& l1, const DenseLayer& l2,
+                            const DenseLayer& l3, const vector<Amostra>& treino,
+                            const vector<Amostra>& teste);
+#endif
+
 } // namespace Barenn
 
 int main(int argc, char** argv) {
@@ -321,12 +339,17 @@ int main(int argc, char** argv) {
             throw runtime_error("Use arquivos distintos para treino e teste.");
         }
 
-        constexpr int epocas = 51;
-        constexpr float taxa = 0.02f;
         // Rede densa com dimensões 64 -> 32 -> 16 -> 10.
         Barenn::DenseLayer l1(Barenn::entradas, Barenn::oculta1);
         Barenn::DenseLayer l2(Barenn::oculta1, Barenn::oculta2);
         Barenn::DenseLayer l3(Barenn::oculta2, Barenn::classes, true);
+        using Barenn::epocas;
+#ifdef BARENN_CUDA
+        const auto cuda = Barenn::executar_cuda(l1, l2, l3, treino, teste);
+        const auto& perdas = cuda.perdas;
+        const auto segundos = cuda.tempo_treino;
+#else
+        using Barenn::taxa;
         vector<float> gradiente(Barenn::classes);
         array<double, epocas> perdas{};
 
@@ -351,6 +374,9 @@ int main(int argc, char** argv) {
         }
         const chrono::duration<double> tempo = chrono::steady_clock::now() - inicio;
 
+        const double segundos = tempo.count();
+#endif
+
         // Imprime as métricas e roda a avaliação após encerrar o cronômetro.
         cout << fixed << setprecision(4)
              << "TREINO | " << treino.size() << " imagens\n";
@@ -358,8 +384,12 @@ int main(int argc, char** argv) {
             cout << "Epoca " << setw(2) << epoca + 1 << "/" << epocas
                  << " | perda media " << perdas[epoca] << "\n";
         }
-        cout << "Tempo de treino " << tempo.count() << " s\n";
+        cout << "Tempo de treino " << segundos << " s\n";
+#ifdef BARENN_CUDA
+        Barenn::avaliar(cuda.previsoes, teste);
+#else
         Barenn::avaliar(Barenn::prever_cpu(l1, l2, l3, teste), teste);
+#endif
     } catch (const exception& erro) {
         cerr << "Erro: " << erro.what() << "\n";
         return 1;
