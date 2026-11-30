@@ -4,7 +4,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=2G
-#SBATCH --time=00:30:00
+#SBATCH --time=00:20:00
 #SBATCH --output=aps2-%j.out
 
 set -euo pipefail
@@ -12,26 +12,20 @@ cd "${SLURM_SUBMIT_DIR:-.}"
 
 resultados="${RESULTADOS:-aps2-resultados}"
 mkdir -p "$resultados"
-nvcc_bin="${NVCC:-nvcc}"
-cxx_bin="${CXX:-c++}"
-if ! command -v "$nvcc_bin" >/dev/null; then
-    printf '%s\n' 'Carregue o módulo CUDA no Franky antes de enviar o job.' >&2
-    exit 1
-fi
+for programa in barenn-legacy barenn barenn-cuda-inicial barenn-cuda; do
+    if [[ ! -x "$programa" ]]; then
+        printf 'Compile no head-node com bash scripts/franky-build.sh antes do sbatch. Falta %s.\n' "$programa" >&2
+        exit 1
+    fi
+done
 
 {
     uname -a
     lscpu
     nvidia-smi
-    "$cxx_bin" --version
-    "$nvcc_bin" --version
-    git rev-parse HEAD
     sha256sum optdigits.tra optdigits.tes optdigits.tra2
 } > "$resultados/ambiente.txt"
 
-git show 27f88c4:barenn.cpp > "$resultados/legado.cpp"
-"$cxx_bin" -std=c++17 -O3 -ffp-contract=off -g "$resultados/legado.cpp" -o barenn-legacy
-make -B CXX="$cxx_bin" NVCC="$nvcc_bin" barenn cuda
 python3 scripts/benchmark.py "$resultados" | tee "$resultados/benchmark.md"
 
 if command -v perf >/dev/null; then
