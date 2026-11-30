@@ -1,28 +1,40 @@
 # APS2 — Otimização da BareNN
 
-A BareNN classifica dígitos de imagens 8 × 8 com uma rede 64 → 32 → 16 → 10 treinada por SGD online. A ordem das 51 épocas e das 3.823 amostras por época foi preservada.
+A BareNN classifica imagens de dígitos de 8 × 8 com uma rede 64 → 32 → 16 → 10. As quatro versões preservam o SGD online com 51 épocas, taxa de aprendizado 0,02 e 3.823 amostras por época.
 
-| Versão | Treino, mediana | Inferência, mediana | Validação |
-| --- | ---: | ---: | --- |
-| [Legado](https://github.com/guedera/awful-barenn/tree/27f88c4) | 0,3732 s | — | 1.717/1.797 acertos, perda 0,0432 |
-| CPU otimizada | 0,1807 s | 0,336 ms (4 threads) | Mesma saída do legado |
-| CUDA inicial | A medir no Franky | A medir no Franky | PR em rascunho |
-| CUDA otimizado | A medir no Franky | A medir no Franky | PR em rascunho |
+## Resultados no Franky
 
-Tempos de CPU medidos no MacBook Air M3 em cinco repetições por configuração. Os cronômetros de treino e inferência medem etapas distintas. A inferência CPU levou 1,082 ms com uma thread. A comparação de saída também passou com o conjunto curto optdigits.tra2.
+| Versão | Treino | Inferência | H2D | D2H |
+| --- | ---: | ---: | ---: | ---: |
+| [Legado](https://github.com/guedera/awful-barenn/tree/27f88c4) | 0,3250 s | — | — | — |
+| CPU otimizada (4 threads na inferência) | 0,1849 s | 0,394903 ms | — | — |
+| CUDA inicial | 2,5368 s | 0,152576 ms | 0,249856 ms | 0,025600 ms |
+| CUDA com memória compartilhada | 1,2608 s | 0,058400 ms | 0,247680 ms | 0,027392 ms |
 
-| Etapa | Hipótese e evidências | Integração |
-| --- | --- | --- |
-| Pesos contíguos e buffers reutilizados | [Issue #1](https://github.com/guedera/awful-barenn/issues/1) | [PR #5](https://github.com/guedera/awful-barenn/pull/5) |
-| Inferência multicore | [Issue #2](https://github.com/guedera/awful-barenn/issues/2) | [PR #6](https://github.com/guedera/awful-barenn/pull/6) |
-| Migração CUDA | [Issue #3](https://github.com/guedera/awful-barenn/issues/3) | [PR #7](https://github.com/guedera/awful-barenn/pull/7) |
-| Memória compartilhada e quatro imagens por bloco | [Issue #4](https://github.com/guedera/awful-barenn/issues/4) | [PR #8](https://github.com/guedera/awful-barenn/pull/8) |
+Medianas de cinco execuções por configuração no mesmo nó compute20 do Franky (Core i9-14900, NVIDIA RTX A1000 de 8 GB, GCC 14.2.0, CUDA 12.8.93, driver 570.124.06). Usamos C++17, -O3 e contração FMA desativada. A inferência CUDA mede o kernel. H2D inclui os dados de treino e de teste, e D2H inclui perdas e escores.
 
-## Compilação e execução em CPU
+Todas as versões produziram 1.717 acertos em 1.797 imagens (95,5%) e perda média de teste 0,0432. A comparação por época e por imagem entre CPU otimizada e ambas as versões CUDA retornou erro absoluto máximo zero nos dois conjuntos de treino testados.
+
+A CPU otimizada reduziu o tempo de treino em 1,76× frente ao legado e teve o menor tempo de treino. A memória compartilhada e o agrupamento de imagens melhoraram o CUDA inicial em 2,01× no treino e 2,61× no kernel de inferência. O treino online usa um bloco para respeitar a dependência entre amostras, o que limita o uso simultâneo dos multiprocessadores da GPU.
+
+| Etapa | Experimento | Integração | Tag anotada |
+| --- | --- | --- | --- |
+| Pesos contíguos e buffers reutilizados | [Issue #1](https://github.com/guedera/awful-barenn/issues/1) | [PR #5](https://github.com/guedera/awful-barenn/pull/5) | [v0.1-cpu-localidade](https://github.com/guedera/awful-barenn/tree/v0.1-cpu-localidade) |
+| Inferência multicore | [Issue #2](https://github.com/guedera/awful-barenn/issues/2) | [PR #6](https://github.com/guedera/awful-barenn/pull/6) | [v0.2-cpu-paralelo](https://github.com/guedera/awful-barenn/tree/v0.2-cpu-paralelo) |
+| Migração CUDA | [Issue #3](https://github.com/guedera/awful-barenn/issues/3) | [PR #7](https://github.com/guedera/awful-barenn/pull/7) | [v0.3-cuda-inicial](https://github.com/guedera/awful-barenn/tree/v0.3-cuda-inicial) |
+| Memória compartilhada e quatro imagens por bloco | [Issue #4](https://github.com/guedera/awful-barenn/issues/4) | [PR #8](https://github.com/guedera/awful-barenn/pull/8) | [v0.4-cuda-compartilhada](https://github.com/guedera/awful-barenn/tree/v0.4-cuda-compartilhada) |
+
+## Reprodução
+
+Para rodar a CPU na main, compile com `make` e execute `BARENN_THREADS=4 BARENN_PROFILE=1 ./barenn optdigits.tra optdigits.tes`. Para repetir a comparação no Franky, use a tag v0.4-cuda-compartilhada ou a main e compile no head-node:
+
 ```bash
-c++ -std=c++17 -O3 -ffp-contract=off -pthread barenn.cpp -o barenn
-BARENN_THREADS=4 BARENN_PROFILE=1 ./barenn optdigits.tra optdigits.tes
+module load cuda/12.8.1
+bash scripts/franky-build.sh
+sbatch scripts/franky.slurm
 ```
+
+O job reúne as quatro versões no mesmo nó. O alvo barenn-cuda-inicial da tag v0.4 mantém a estratégia inicial e compartilha o código de medição do alvo otimizado. Os resultados ficam em aps2-resultados, incluindo dados brutos, validação, ambiente e perfis disponíveis.
 
 ---
 
