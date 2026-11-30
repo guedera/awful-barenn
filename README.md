@@ -1,3 +1,31 @@
+# APS2 — Otimização da BareNN
+
+A BareNN classifica dígitos de imagens 8 × 8 com uma rede 64 → 32 → 16 → 10 treinada por SGD online. A ordem das 51 épocas e das 3.823 amostras por época foi preservada.
+
+| Versão | Treino, mediana | Inferência, mediana | Validação |
+| --- | ---: | ---: | --- |
+| [Legado](https://github.com/guedera/awful-barenn/tree/27f88c4) | 0,3732 s | — | 1.717/1.797 acertos, perda 0,0432 |
+| CPU otimizada | 0,1807 s | 0,336 ms (4 threads) | Mesma saída do legado |
+| CUDA inicial | A medir no Franky | A medir no Franky | PR em rascunho |
+| CUDA otimizado | A medir no Franky | A medir no Franky | PR em rascunho |
+
+Tempos de CPU medidos no MacBook Air M3 em cinco repetições por configuração. Os cronômetros de treino e inferência medem etapas distintas. A inferência CPU levou 1,082 ms com uma thread. A comparação de saída também passou com o conjunto curto optdigits.tra2.
+
+| Etapa | Hipótese e evidências | Integração |
+| --- | --- | --- |
+| Pesos contíguos e buffers reutilizados | [Issue #1](https://github.com/guedera/awful-barenn/issues/1) | [PR #5](https://github.com/guedera/awful-barenn/pull/5) |
+| Inferência multicore | [Issue #2](https://github.com/guedera/awful-barenn/issues/2) | [PR #6](https://github.com/guedera/awful-barenn/pull/6) |
+| Migração CUDA | [Issue #3](https://github.com/guedera/awful-barenn/issues/3) | [PR #7](https://github.com/guedera/awful-barenn/pull/7) |
+| Memória compartilhada e quatro imagens por bloco | [Issue #4](https://github.com/guedera/awful-barenn/issues/4) | [PR #8](https://github.com/guedera/awful-barenn/pull/8) |
+
+## Compilação e execução em CPU
+```bash
+c++ -std=c++17 -O3 -ffp-contract=off -pthread barenn.cpp -o barenn
+BARENN_THREADS=4 BARENN_PROFILE=1 ./barenn optdigits.tra optdigits.tes
+```
+
+---
+
 # Projeto Barenn: O Legado, a Sobrevivência e o Salto para a GPU
 
 Era uma segunda-feira aparentemente tranquila quando a demanda chegou à sua mesa. A liderança técnica se aproximou com um sorriso contido e soltou aquela frase clássica que faz qualquer engenheiro gelar por dentro:
