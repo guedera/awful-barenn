@@ -310,6 +310,33 @@ void avaliar(const vector<Escores>& previsoes, const vector<Amostra>& teste) {
     }
 }
 
+void registrar_validacao(const array<double, epocas>& perdas,
+                         const vector<Escores>& previsoes) {
+    const char* caminho = getenv("BARENN_VALIDACAO");
+    if (!caminho) {
+        return;
+    }
+
+    ofstream arquivo(caminho);
+    arquivo << scientific << setprecision(17);
+    for (size_t i = 0; i < perdas.size(); ++i) {
+        arquivo << "epoca," << i + 1 << ',' << perdas[i] << '\n';
+    }
+    for (size_t i = 0; i < previsoes.size(); ++i) {
+        const auto& escores = previsoes[i];
+        arquivo << "imagem," << i + 1 << ','
+                << (max_element(escores.begin(), escores.end()) - escores.begin());
+        for (float escore : escores) {
+            arquivo << ',' << escore;
+        }
+        arquivo << '\n';
+    }
+    arquivo.close();
+    if (!arquivo) {
+        throw runtime_error("Não foi possível salvar a validação em " + string(caminho));
+    }
+}
+
 #ifdef BARENN_CUDA
 struct ResultadoCuda {
     array<double, epocas> perdas{};
@@ -386,10 +413,12 @@ int main(int argc, char** argv) {
         }
         cout << "Tempo de treino " << segundos << " s\n";
 #ifdef BARENN_CUDA
-        Barenn::avaliar(cuda.previsoes, teste);
+        const auto& previsoes = cuda.previsoes;
 #else
-        Barenn::avaliar(Barenn::prever_cpu(l1, l2, l3, teste), teste);
+        const auto previsoes = Barenn::prever_cpu(l1, l2, l3, teste);
 #endif
+        Barenn::registrar_validacao(perdas, previsoes);
+        Barenn::avaliar(previsoes, teste);
     } catch (const exception& erro) {
         cerr << "Erro: " << erro.what() << "\n";
         return 1;
