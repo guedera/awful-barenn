@@ -97,17 +97,77 @@ vector<float> empacotar(const vector<Amostra>& dados) {
     return imagens;
 }
 
+#ifdef BARENN_CUDA_INITIAL
+constexpr bool transposto = false;
+#else
+constexpr bool transposto = true;
+#endif
+
+template<int Entradas, int Saidas>
+__device__ int indice_peso(int i, int j) {
+    return transposto ? j * Saidas + i : i * Entradas + j;
+}
+
+template<int Entradas, int Saidas>
+struct CamadaLocal {
+    float pesos[Entradas * Saidas];
+    float vieses[Saidas];
+
+    __device__ Camada dados() { return {pesos, vieses}; }
+
+    __device__ void carregar(Camada global) {
+        for (int k = threadIdx.x; k < Entradas * Saidas; k += blockDim.x) {
+            pesos[(k % Entradas) * Saidas + k / Entradas] = global.pesos[k];
+        }
+        if (threadIdx.x < Saidas) {
+            vieses[threadIdx.x] = global.vieses[threadIdx.x];
+        }
+    }
+
+    __device__ void gravar(Camada global) const {
+        for (int k = threadIdx.x; k < Entradas * Saidas; k += blockDim.x) {
+            global.pesos[k] = pesos[(k % Entradas) * Saidas + k / Entradas];
+        }
+        if (threadIdx.x < Saidas) {
+            global.vieses[threadIdx.x] = vieses[threadIdx.x];
+        }
+    }
+};
+
+struct RedeLocal {
+    CamadaLocal<entradas, oculta1> l1;
+    CamadaLocal<oculta1, oculta2> l2;
+    CamadaLocal<oculta2, classes> l3;
+
+    __device__ Rede carregar(Rede global) {
+        l1.carregar(global.l1);
+        l2.carregar(global.l2);
+        l3.carregar(global.l3);
+        __syncthreads();
+        return {l1.dados(), l2.dados(), l3.dados()};
+    }
+
+    __device__ void gravar(Rede global) const {
+        l1.gravar(global.l1);
+        l2.gravar(global.l2);
+        l3.gravar(global.l3);
+    }
+};
+
+constexpr int warp = 32;
+constexpr int imagens_por_bloco = transposto ? 4 : 1;
+
 template<int Entradas, int Saidas, bool Final>
 __device__ void forward(Camada camada, const float* entrada, float* saida) {
-    const int i = threadIdx.x;
+    const int i = threadIdx.x % warp;
     if (i < Saidas) {
         float soma = camada.vieses[i];
         for (int j = 0; j < Entradas; ++j) {
-            soma += entrada[j] * camada.pesos[i * Entradas + j];
+            soma += entrada[j] * camada.pesos[indice_peso<Entradas, Saidas>(i, j)];
         }
         saida[i] = Final || soma > 0.0f ? soma : 0.0f;
     }
-    __syncthreads();
+    __syncwarp();
 }
 
 template<int Entradas, int Saidas, bool Final, bool Propagar = true>
@@ -123,7 +183,7 @@ __device__ void backward(Camada camada, const float* entrada, const float* saida
         for (int j = i; j < Entradas; j += blockDim.x) {
             float soma = 0.0f;
             for (int k = 0; k < Saidas; ++k) {
-                soma += delta[k] * camada.pesos[k * Entradas + j];
+                soma += delta[k] * camada.pesos[indice_peso<Entradas, Saidas>(k, j)];
             }
             grad_in[j] = soma;
         }
@@ -131,11 +191,17 @@ __device__ void backward(Camada camada, const float* entrada, const float* saida
     }
 
     if (i < Saidas) {
+        camada.vieses[i] -= taxa * delta[i];
+    }
+    if constexpr (transposto) {
+        for (int k = i; k < Entradas * Saidas; k += blockDim.x) {
+            camada.pesos[k] -= taxa * (delta[k % Saidas] * entrada[k / Saidas]);
+        }
+    } else if (i < Saidas) {
         const float d = delta[i];
         for (int j = 0; j < Entradas; ++j) {
-            camada.pesos[i * Entradas + j] -= taxa * (d * entrada[j]);
+            camada.pesos[indice_peso<Entradas, Saidas>(i, j)] -= taxa * (d * entrada[j]);
         }
-        camada.vieses[i] -= taxa * d;
     }
     __syncthreads();
 }
@@ -152,12 +218,17 @@ __device__ void prever(Rede rede, const float* entrada, Ativacoes& a) {
     forward<oculta2, classes, true>(rede.l3, a.l2, a.l3);
 }
 
-__global__ void treinar_epoca(Rede rede, const float* imagens, const int* rotulos,
+__global__ void treinar_epoca(Rede global, const float* imagens, const int* rotulos,
                               int quantidade, double* perdas, int epoca) {
     __shared__ Ativacoes a;
     __shared__ float delta1[oculta1];
     __shared__ float delta2[oculta2];
     __shared__ float delta3[classes];
+    Rede rede = global;
+#ifndef BARENN_CUDA_INITIAL
+    __shared__ RedeLocal compartilhada;
+    rede = compartilhada.carregar(global);
+#endif
 
     const int i = threadIdx.x;
     double total = 0.0;
@@ -185,14 +256,29 @@ __global__ void treinar_epoca(Rede rede, const float* imagens, const int* rotulo
     if (i == 0) {
         perdas[epoca] = total / quantidade;
     }
+#ifndef BARENN_CUDA_INITIAL
+    compartilhada.gravar(global);
+#endif
 }
 
-__global__ void inferir(Rede rede, const float* imagens, float* escores) {
-    __shared__ Ativacoes a;
-    const size_t n = blockIdx.x;
+__global__ void inferir(Rede global, const float* imagens, float* escores,
+                        size_t quantidade) {
+    __shared__ Ativacoes ativacoes[imagens_por_bloco];
+    Rede rede = global;
+#ifndef BARENN_CUDA_INITIAL
+    __shared__ RedeLocal compartilhada;
+    rede = compartilhada.carregar(global);
+#endif
+    const int grupo = threadIdx.x / warp;
+    const size_t n = static_cast<size_t>(blockIdx.x) * imagens_por_bloco + grupo;
+    if (n >= quantidade) {
+        return;
+    }
+    Ativacoes& a = ativacoes[grupo];
     prever(rede, imagens + n * entradas, a);
-    if (threadIdx.x < classes) {
-        escores[n * classes + threadIdx.x] = a.l3[threadIdx.x];
+    const int i = threadIdx.x % warp;
+    if (i < classes) {
+        escores[n * classes + i] = a.l3[i];
     }
 }
 
@@ -234,13 +320,14 @@ ResultadoCuda executar_cuda(const DenseLayer& l1, const DenseLayer& l2,
     rotulos_gpu.enviar(rotulos.data());
     enviado.marcar();
     for (int epoca = 0; epoca < epocas; ++epoca) {
-        treinar_epoca<<<1, 32>>>(rede, treino_gpu.get(), rotulos_gpu.get(),
+        treinar_epoca<<<1, warp>>>(rede, treino_gpu.get(), rotulos_gpu.get(),
                                  static_cast<int>(treino.size()), perdas_gpu.get(), epoca);
         conferir(cudaGetLastError(), "treinar_epoca");
     }
     treinado.marcar();
-    inferir<<<static_cast<unsigned>(teste.size()), 32>>>(rede, teste_gpu.get(),
-                                                         escores_gpu.get());
+    const auto blocos = (teste.size() + imagens_por_bloco - 1) / imagens_por_bloco;
+    inferir<<<static_cast<unsigned>(blocos), warp * imagens_por_bloco>>>(
+        rede, teste_gpu.get(), escores_gpu.get(), teste.size());
     conferir(cudaGetLastError(), "inferir");
     inferido.marcar();
     perdas_gpu.receber(resultado.perdas.data());
